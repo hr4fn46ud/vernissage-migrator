@@ -75,15 +75,25 @@ Vernissage instances typically do not support direct username/password login via
 1. Log in to the instance in your browser
 2. Open DevTools (F12) → Network tab
 3. Reload the page
-4. Click any request to `/api/v1/...`
-5. Under Request Headers, copy the value of `Authorization: Bearer eyJ...`
-6. Pass only the part after `Bearer ` to `--token`
+4. Click any authenticated request to `/api/v1/...`
+5. Under **Request Headers**, find the `Cookie` header and copy only the value
+   of the `access-token` cookie (the long value beginning with `eyJ`)
+6. Pass that value to `--token`
+
+Depending on the Vernissage version, the token may instead appear directly as
+`Authorization: Bearer eyJ...`. In that case, pass only the part after `Bearer `.
+Do not copy the `refresh-token` or `xsrf-token` cookies: they are not accepted by
+the migrator and should be treated as secrets as well.
+
+Alternatively, open DevTools → Application (or Storage) → Cookies, select the
+instance domain, and copy the value of `access-token` there.
 
 **Verify the token works:**
 
 ```bash
-curl -s -H "Authorization: Bearer eyJ..." \
-  "https://your-instance.example/api/v1/users/myuser" | jq '.account'
+TOKEN='eyJ...'
+curl -fsS -H "Authorization: Bearer ${TOKEN}" \
+  "https://your-instance.example/api/v1/users/myuser" | jq -r '.account'
 ```
 
 ## Subcommands
