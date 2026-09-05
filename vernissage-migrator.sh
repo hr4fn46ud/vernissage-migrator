@@ -18,6 +18,7 @@
 # Configuration
 # ---------------------------------------------------------------------------
 
+SCRIPT_VERSION="0.9-beta6"
 EXPORT_DIR="${EXPORT_DIR:-vernissage_export}"
 # Ensure absolute path (also works when EXPORT_DIR is passed via environment variable)
 if [[ "${EXPORT_DIR}" != /* ]]; then
@@ -1757,6 +1758,7 @@ HTMLEOF
 usage() {
     cat <<EOF
 Usage:
+  $0 --version
   $0 export  --source URL --user NAME [--password PASS | --token TOKEN] [--debug]
   $0 import  --target URL --user NAME [--password PASS | --token TOKEN] [--email EMAIL] [--debug]
   $0 full    --source URL --source-user NAME --source-password PASS \\
@@ -1768,7 +1770,7 @@ Options:
   --password PASS   Password for direct login (only works with email+password accounts)
   --token TOKEN     Pass a Bearer token directly (recommended, always works)
                     Get the token: Browser → F12 → Network → any /api/v1/ request
-                    → Request Headers → copy "Authorization: Bearer eyJ..."
+                    → Request Headers → Cookie → copy only the "access-token" value
   --email EMAIL     Email address for registration on the target instance (open instances only)
   --local           Import in local-only mode: sets visibility to "quietPublic" so posts
                     appear on your profile but are not federated to followers' timelines.
@@ -1802,6 +1804,11 @@ EOF
 main() {
 [[ $# -lt 1 ]] && usage
 MODE="$1"; shift
+
+if [[ "$MODE" == "--version" || "$MODE" == "version" ]]; then
+    printf 'vernissage-migrator %s\n' "$SCRIPT_VERSION"
+    exit 0
+fi
 
 [[ -t 1 ]] && clear
 check_deps
