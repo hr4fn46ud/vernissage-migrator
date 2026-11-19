@@ -18,7 +18,7 @@
 # Configuration
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION="0.9-beta6"
+SCRIPT_VERSION="0.9-beta7"
 EXPORT_DIR="${EXPORT_DIR:-vernissage_export}"
 # Ensure absolute path (also works when EXPORT_DIR is passed via environment variable)
 if [[ "${EXPORT_DIR}" != /* ]]; then
@@ -128,13 +128,33 @@ api_login() {
     echo "  ✓ Login successful."
 }
 
+# HTTP status code of the last api_get call ("000" = transport error).
+# Passed via status file so it survives command substitutions in callers.
+API_LAST_HTTP_CODE=""
+API_STATUS_FILE="${TMPDIR:-/tmp}/vernissage-migrator-api-status.$$"
+trap 'rm -f "$API_STATUS_FILE"' EXIT
+
 api_get() {
     local path="$1"; shift
     rdelay
-    curl -sf "${API_BASE}/${path}" \
+    local response body code
+    response=$(curl -s -w "\n%{http_code}" "${API_BASE}/${path}" \
         -H "Accept: application/json" \
         -H "Authorization: Bearer ${API_TOKEN}" \
-        "$@" || true
+        "$@") || response=$'\n000'
+    code="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+    printf '%s' "$code" > "$API_STATUS_FILE" 2>/dev/null || true
+    API_LAST_HTTP_CODE="$code"
+    if [[ "$code" != 2* && "$code" != 3* ]]; then
+        printf '%s' ""
+        return 1
+    fi
+    printf '%s' "$body"
+}
+
+api_http_code() {
+    [[ -r "$API_STATUS_FILE" ]] && cat "$API_STATUS_FILE" || echo "000"
 }
 
 api_get_paginated() {
@@ -304,8 +324,23 @@ do_export() {
     local profile
     profile=$(api_get "users/${username}")
     if [[ -z "$profile" || "$(echo "$profile" | jq -r '.account // empty')" == "" ]]; then
-        echo "  ✗ Could not load profile: ${profile}"
-        echo "  Hint: Token expired? Grab a fresh one from browser DevTools."
+        local http_code
+        http_code=$(api_http_code)
+        echo "  ✗ Could not load profile (HTTP ${http_code})."
+        case "$http_code" in
+            401|403)
+                echo "  Hint: Token rejected by instance (expired or wrong). Grab a fresh access-token from browser DevTools."
+                ;;
+            404)
+                echo "  Hint: User or instance not found. Check --user and the instance URL."
+                ;;
+            000|0)
+                echo "  Hint: Instance unreachable. Check the URL and your network connection."
+                ;;
+            *)
+                echo "  Hint: Unexpected API response; see --debug for details."
+                ;;
+        esac
         rm -rf "$staging_dir"
         exit 1
     fi
@@ -1933,3 +1968,4 @@ esac
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     main "$@"
 fi
+
