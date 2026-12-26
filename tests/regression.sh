@@ -81,7 +81,7 @@ portable_export="${TEST_DIR}/portable-export"
 EXPORT_DIR="$portable_export"
 RESUME_FILE="${EXPORT_DIR}/.imported_ids"
 api_get() {
-    printf '%s\n' '{"id":"account-1","account":"test@example.test","name":"Test"}'
+    printf '%s\n' '{"id":"account-1","account":"test@example.test","name":"Test","emailWasConfirmed":true}'
 }
 api_get_paginated() {
     case "$1" in
@@ -117,6 +117,7 @@ printf '%s\n' '[{"id":"status-2","createdAt":"2026-01-01T00:00:00Z","attachments
 EXPORT_DIR="$partial_import"
 RESUME_FILE="${EXPORT_DIR}/.imported_ids"
 api_put() { printf '%s\n' '{"name":"Test"}'; }
+api_http_code() { echo 200; }
 api_post_multipart() {
     if [[ "$*" == *'a.jpg'* ]]; then printf '%s\n' '{"id":"media-1"}'; else printf '%s\n' '{}'; fi
 }

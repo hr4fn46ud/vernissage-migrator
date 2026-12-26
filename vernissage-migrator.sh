@@ -18,7 +18,7 @@
 # Configuration
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION="0.9-beta7"
+SCRIPT_VERSION="1.0"
 EXPORT_DIR="${EXPORT_DIR:-vernissage_export}"
 # Ensure absolute path (also works when EXPORT_DIR is passed via environment variable)
 if [[ "${EXPORT_DIR}" != /* ]]; then
@@ -26,8 +26,8 @@ if [[ "${EXPORT_DIR}" != /* ]]; then
 fi
 
 REQUEST_DELAY=0.5   # Seconds between API calls
-DEBUG=0             # Set to 1 for verbose curl output
-LOCAL_ONLY=0        # Set to 1 to suppress federation (--local flag)
+DEBUG=0             # Set to 1 to print API responses
+LOCAL_ONLY=0        # Set to 1 to import public posts as "quietPublic" (--local flag)
 
 # Hashtag mapping: entries of the form "#old=#new"
 # Example: HASHTAG_MAP=("#sourceinstance=#targetinstance")
@@ -37,7 +37,8 @@ HASHTAG_MAP=()
 OVERRIDE_DISPLAYNAME=""
 OVERRIDE_BIO=""
 
-# Resume file: stores already imported status IDs
+# Resume file: stores already imported status IDs. do_import switches to one file
+# per target instance, so an export can be imported into several instances.
 RESUME_FILE="${EXPORT_DIR}/.imported_ids"
 
 # ---------------------------------------------------------------------------
@@ -77,6 +78,19 @@ json_escape() {
 is_imported() {
     local sid="$1"
     [[ -f "$RESUME_FILE" ]] && grep -qxF -- "$sid" "$RESUME_FILE"
+}
+
+# Select the resume file of one target account. A file written by versions before
+# 1.0 (without target) is taken over by the first target that is imported to.
+select_resume_file() {
+    local key
+    key=$(printf '%s' "${1#*://}_${2#@}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '_')
+    local legacy="${EXPORT_DIR}/.imported_ids"
+    RESUME_FILE="${legacy}.${key}"
+    if [[ ! -f "$RESUME_FILE" && -f "$legacy" ]]; then
+        mv "$legacy" "$RESUME_FILE" || return 1
+        echo "  Resume file of an earlier version assigned to this target."
+    fi
 }
 
 # Mark a status ID as imported
@@ -131,8 +145,19 @@ api_login() {
 # HTTP status code of the last api_get call ("000" = transport error).
 # Passed via status file so it survives command substitutions in callers.
 API_LAST_HTTP_CODE=""
-API_STATUS_FILE="${TMPDIR:-/tmp}/vernissage-migrator-api-status.$$"
+API_STATUS_FILE=$(mktemp)
 trap 'rm -f "$API_STATUS_FILE"' EXIT
+
+set_api_status() {
+    API_LAST_HTTP_CODE="$1"
+    printf '%s' "$1" > "$API_STATUS_FILE" 2>/dev/null || true
+}
+
+# Print method, path, status and body of a response when --debug is set.
+debug_response() {
+    [[ "$DEBUG" -eq 1 ]] || return 0
+    printf '  [debug] %s %s → HTTP %s: %s\n' "$1" "$2" "$3" "$4" >&2
+}
 
 api_get() {
     local path="$1"; shift
@@ -144,13 +169,17 @@ api_get() {
         "$@") || response=$'\n000'
     code="${response##*$'\n'}"
     body="${response%$'\n'*}"
-    printf '%s' "$code" > "$API_STATUS_FILE" 2>/dev/null || true
-    API_LAST_HTTP_CODE="$code"
+    set_api_status "$code"
+    debug_response GET "$path" "$code" "$body"
     if [[ "$code" != 2* && "$code" != 3* ]]; then
         printf '%s' ""
         return 1
     fi
     printf '%s' "$body"
+}
+
+is_own_profile() {
+    printf '%s' "$1" | jq -e 'has("emailWasConfirmed") and .emailWasConfirmed != null' &>/dev/null
 }
 
 api_http_code() {
@@ -191,63 +220,51 @@ api_get_paginated() {
 
         all=$(echo "$all $items" | jq -s 'add')
         [[ "$count" -lt "$limit" ]] && break
-        max_id=$(echo "$items" | jq -r '.[-1].id // empty')
-        [[ -z "$max_id" ]] && break
+        # Following and followers are paged by the ID of the follow relation, which
+        # only the response's maxId contains. The item ID is the ID of the user.
+        local next_id
+        next_id=$(echo "$page" | jq -r 'if type == "object" then .maxId // empty else empty end')
+        [[ -z "$next_id" ]] && next_id=$(echo "$items" | jq -r '.[-1].id // empty')
+        [[ -z "$next_id" || "$next_id" == "$max_id" ]] && break
+        max_id="$next_id"
     done
 
     echo "$all"
 }
 
-api_put() {
-    local path="$1" data="$2"
-    rdelay
-    curl -sf -X PUT "${API_BASE}/${path}" \
-        -H "Accept: application/json" \
-        -H "Content-Type: application/json" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        -d "$data" || true
-}
-
-api_post_json() {
-    local path="$1" data="$2"
+# Shared by PUT and POST. Prints the body on success and on HTTP 429, so that the
+# caller can read waitSeconds. Everything else is reported on stderr.
+api_send() {
+    local method="$1" path="$2"; shift 2
     rdelay
     local tmpfile http_code body
     tmpfile=$(mktemp)
     http_code=$(curl -s -o "$tmpfile" -w "%{http_code}" \
-        -X POST "${API_BASE}/${path}" \
+        -X "$method" "${API_BASE}/${path}" \
         -H "Accept: application/json" \
-        -H "Content-Type: application/json" \
         -H "Authorization: Bearer ${API_TOKEN}" \
-        -d "$data")
+        "$@") || http_code="000"
     body=$(cat "$tmpfile"); rm -f "$tmpfile"
-    if [[ "$http_code" -eq 429 ]]; then
-        # Rate limit – return body so caller can read waitSeconds
-        echo "$body"
-    elif [[ "$http_code" -lt 200 || "$http_code" -gt 299 ]]; then
-        echo "  ✗ POST ${path} → HTTP ${http_code}: ${body}" >&2
-        echo ""
-    else
-        echo "$body"
-    fi
+    set_api_status "$http_code"
+    debug_response "$method" "$path" "$http_code" "$body"
+    case "$http_code" in
+        2*)  printf '%s\n' "$body" ;;
+        429) printf '%s\n' "$body"; return 1 ;;
+        *)   echo "  ✗ ${method} ${path} → HTTP ${http_code}: ${body}" >&2; return 1 ;;
+    esac
+}
+
+api_put() {
+    api_send PUT "$1" -H "Content-Type: application/json" -d "$2"
+}
+
+api_post_json() {
+    api_send POST "$1" -H "Content-Type: application/json" -d "$2"
 }
 
 api_post_multipart() {
     local path="$1"; shift
-    rdelay
-    local tmpfile http_code body
-    tmpfile=$(mktemp)
-    http_code=$(curl -s -o "$tmpfile" -w "%{http_code}" \
-        -X POST "${API_BASE}/${path}" \
-        -H "Accept: application/json" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        "$@")
-    body=$(cat "$tmpfile"); rm -f "$tmpfile"
-    if [[ "$http_code" -lt 200 || "$http_code" -gt 299 ]]; then
-        echo "  ✗ POST ${path} → HTTP ${http_code}: ${body}" >&2
-        echo ""
-    else
-        echo "$body"
-    fi
+    api_send POST "$path" "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -255,7 +272,7 @@ api_post_multipart() {
 # ---------------------------------------------------------------------------
 
 do_cors() {
-    local endpoint="$1" bucket="$2" key="$3" secret="$4" origin="$5"
+    local endpoint="${1%/}" bucket="$2" key="$3" secret="$4" origin="${5%/}"
 
     echo "=== CORS Configuration for ${bucket} ==="
     echo ""
@@ -268,7 +285,7 @@ do_cors() {
         echo "    Debian/Ubuntu: sudo apt install awscli"
         echo "    Or:            pip install awscli"
         echo ""
-        echo "  Alternative: set CORS manually via the Hetzner console."
+        echo "  Alternative: set CORS manually via the console of your storage provider."
         exit 1
     fi
 
@@ -284,14 +301,17 @@ do_cors() {
             }]
         }')
 
-    echo "  Setting CORS for origin: ${origin}"
-    AWS_ACCESS_KEY_ID="$key" \
+    echo "  Setting CORS for origin: ${origin} (replaces existing CORS rules of the bucket)"
+    if ! AWS_ACCESS_KEY_ID="$key" \
     AWS_SECRET_ACCESS_KEY="$secret" \
     aws s3api put-bucket-cors \
         --bucket "$bucket" \
         --cors-configuration "$cors_config" \
         --endpoint-url "$endpoint" \
-        --region us-east-1 2>&1
+        --region us-east-1 2>&1; then
+        echo "  ✗ CORS configuration could not be written."
+        exit 1
+    fi
 
     echo ""
     echo "  Verifying CORS headers ..."
@@ -354,6 +374,15 @@ do_export() {
         exit 1
     fi
 
+    # The server returns private fields only to the owner of the profile. Without
+    # them the token belongs to another account and followers-only posts would be
+    # missing from the export without any error.
+    if ! is_own_profile "$profile"; then
+        echo "  ✗ The token does not belong to '${username}'; the export would be incomplete."
+        rm -rf "$staging_dir"
+        exit 1
+    fi
+
     echo ""
     echo "[2/4] Fetching statuses (photos) ..."
     local statuses
@@ -376,11 +405,11 @@ do_export() {
             local url
             url=$(echo "$att_json" | jq -r '.originalFile.url // .smallFile.url // .url // empty')
             if [[ -n "$url" ]]; then
-                local ext="${url##*.}"
-                ext="${ext%%\?*}"
-                ext="${ext:0:4}"
+                local ext="${url%%[?#]*}"
+                ext="${ext##*.}"
+                [[ "$ext" =~ ^[A-Za-z0-9]{1,5}$ ]] || ext="jpg"
                 local fname
-                local relative_file="photos/${sid}_${att_index}.${ext}"
+                local relative_file="photos/${sid//[^A-Za-z0-9_-]/_}_${att_index}.${ext}"
                 fname="${staging_dir}/${relative_file}"
                 if curl -sfL -o "$fname" "$url"; then
                     echo "  Photo: ${relative_file##*/}"
@@ -395,8 +424,8 @@ do_export() {
                     echo "  ✗ Export aborted; existing export files were left unchanged."
                     exit 1
                 fi
-                att_index=$((att_index + 1))
             fi
+            att_index=$((att_index + 1))
         done < <(echo "$status_json" | jq -c '.attachments[]? // empty')
 
     done < <(echo "$statuses" | jq -c '.[]')
@@ -473,15 +502,26 @@ check_or_register() {
                 echo "  ✗ Account '${username}' exists but password is wrong."
                 echo "  Please check your password or use --token instead."
                 exit 1
-            else
-                echo "  Account '${username}' not found (HTTP ${profile_code}), attempting registration ..."
+            elif [[ "$profile_code" -ne 404 ]]; then
+                echo "  ✗ Could not check whether '${username}' exists (HTTP ${profile_code})."
+                exit 1
             fi
         else
-            echo "  Login failed (HTTP 400, code: ${error_code}), attempting registration ..."
+            echo "  ✗ Login failed (HTTP 400): ${body}"
+            exit 1
         fi
     else
-        echo "  Account not reachable (HTTP ${http_code}), attempting registration ..."
+        # 428 = two-factor code required, 403 = blocked or not approved.
+        echo "  ✗ Login failed (HTTP ${http_code}): ${body}"
+        echo "  Hint: accounts with two-factor authentication need --token."
+        exit 1
     fi
+
+    if [[ -z "$email" ]]; then
+        echo "  ✗ Account '${username}' does not exist. Pass --email to register it."
+        exit 1
+    fi
+    echo "  Account '${username}' not found, attempting registration ..."
 
     local reg_body
     reg_body=$(jq -n \
@@ -491,7 +531,7 @@ check_or_register() {
           agreement: true, emailNotifications: false, locale: "en_US"}')
 
     tmpfile=$(mktemp)
-    for reg_ep in "account/register" "register"; do
+    for reg_ep in "register" "account/register"; do
         http_code=$(curl -s -o "$tmpfile" -w "%{http_code}" \
             -X POST "${API_BASE}/${reg_ep}" \
             -H "Accept: application/json" \
@@ -539,6 +579,79 @@ check_or_register() {
 # Import
 # ---------------------------------------------------------------------------
 
+# License, category and location IDs are generated per instance. Sending the IDs of
+# the source instance would fail or point to something else, so entries are matched
+# by content.
+TARGET_LICENSES="[]"
+TARGET_CATEGORIES="[]"
+
+load_target_catalog() {
+    local response
+    TARGET_LICENSES="[]"
+    TARGET_CATEGORIES="[]"
+    if response=$(api_get "licenses?page=1&size=100"); then
+        TARGET_LICENSES=$(echo "$response" | jq -c 'if type == "array" then . else .data // [] end')
+    else
+        echo "  ⚠ Licenses of the target instance not available; photos are imported without license."
+    fi
+    if response=$(api_get "categories/all"); then
+        TARGET_CATEGORIES=$(echo "$response" | jq -c 'if type == "array" then . else [] end')
+    else
+        echo "  ⚠ Categories of the target instance not available; posts are imported without category."
+    fi
+}
+
+target_license_id() {
+    echo "$1" | jq -r --argjson all "$TARGET_LICENSES" '
+        .license as $l
+        | if $l == null then empty
+          else ([$all[] | select(.name == $l.name and .code == $l.code)]
+                + [$all[] | select($l.code != "" and .code == $l.code)])[0].id // empty end'
+}
+
+target_category_id() {
+    echo "$1" | jq -r --argjson all "$TARGET_CATEGORIES" '
+        .category.name as $n
+        | if $n == null then empty
+          else [$all[] | select(.name == $n)][0].id // empty end'
+}
+
+target_location_id() {
+    local name code query response
+    name=$(echo "$1" | jq -r '.location.name // empty')
+    code=$(echo "$1" | jq -r '.location.country.code // empty')
+    [[ -z "$name" || -z "$code" ]] && return 0
+    query=$(jq -rn --arg n "$name" --arg c "$code" '"code=\($c|@uri)&query=\($n|@uri)"')
+    response=$(api_get "locations?${query}") || return 0
+    echo "$response" | jq -r --argjson att "$1" '
+        $att.location as $l
+        | [.[]? | select(.name == $l.name and .latitude == $l.latitude and .longitude == $l.longitude)][0].id // empty'
+}
+
+# Build the body for PUT /attachments/:id from the upload response (which holds the
+# required URLs) and the exported attachment.
+attachment_metadata() {
+    local upload="$1" att_json="$2" desc="$3"
+    local license_id location_id
+    license_id=$(target_license_id "$att_json")
+    location_id=$(target_location_id "$att_json")
+    if [[ -z "$license_id" ]] && echo "$att_json" | jq -e '.license.name' &>/dev/null; then
+        echo "  ⚠ License not available on the target: $(echo "$att_json" | jq -r '.license.name')" >&2
+    fi
+    if [[ -z "$location_id" ]] && echo "$att_json" | jq -e '.location.name' &>/dev/null; then
+        echo "  ⚠ Location not available on the target: $(echo "$att_json" | jq -r '.location.name')" >&2
+    fi
+    jq -n --argjson up "$upload" --argjson att "$att_json" \
+        --arg desc "$desc" --arg lic "$license_id" --arg loc "$location_id" '
+        def filled: with_entries(select(.value != null and .value != ""));
+        {url: $up.url, previewUrl: $up.previewUrl}
+        + ({description: $desc, blurhash: $att.blurhash, licenseId: $lic, locationId: $loc} | filled)
+        + (($att.metadata.exif // {})
+           | {make, model, lens, createDate, focalLenIn35mmFilm, fNumber, exposureTime,
+              photographicSensitivity, software, film, chemistry, scanner, latitude,
+              longitude, flash, focalLength} | filled)'
+}
+
 do_import() {
     local target_url="$1" username="$2"
 
@@ -549,10 +662,36 @@ do_import() {
         exit 1
     fi
 
+    if ! jq -e 'type == "object"' "${EXPORT_DIR}/profile.json" &>/dev/null || \
+       [[ ! -f "${EXPORT_DIR}/statuses.json" ]]; then
+        echo "  ✗ '${EXPORT_DIR}' does not contain a complete export."
+        exit 1
+    fi
+
+    # Never publish to an account other than the requested one.
+    local target_profile
+    if ! target_profile=$(api_get "users/${username}"); then
+        echo "  ✗ Could not load target profile (HTTP $(api_http_code)). Check --user, --target and the token."
+        exit 1
+    fi
+    if ! is_own_profile "$target_profile"; then
+        echo "  ✗ The token does not belong to '${username}' on ${target_url}."
+        exit 1
+    fi
+    if [[ "$(echo "$target_profile" | jq -r '.emailWasConfirmed')" != "true" ]]; then
+        echo "  ✗ The email address of '${username}' is not confirmed yet; the instance would reject uploads."
+        exit 1
+    fi
+
+    if ! select_resume_file "$target_url" "$username"; then
+        echo "  ✗ Could not prepare the resume file."
+        exit 1
+    fi
+
     # Resume mode: load already imported IDs
     local resume_count=0
     if [[ -f "$RESUME_FILE" ]]; then
-        resume_count=$(wc -l < "$RESUME_FILE")
+        resume_count=$(($(wc -l < "$RESUME_FILE")))
         echo "  ↩ Resume mode: ${resume_count} already imported statuses will be skipped."
     fi
 
@@ -566,9 +705,15 @@ do_import() {
     bio_raw=$(echo "$profile" | jq -r '.bio // ""')
     bio=$(apply_hashtag_map "${OVERRIDE_BIO:-$bio_raw}")
 
+    # The server replaces the whole profile: omitted fields are deleted and omitted
+    # settings are switched off. Send the current values of the target account along.
     local profile_data
-    profile_data=$(jq -n --arg n "$name" --arg b "$bio" '{name: $n, bio: $b}')
-    if api_put "users/${username}" "$profile_data" | jq -e '.name' &>/dev/null; then
+    profile_data=$(echo "$target_profile" | jq --arg n "$name" --arg b "$bio" '
+        {name, bio, locale, fields: (.fields // []), manuallyApprovesFollowers,
+         includePublicPostsInSearchEngines, includeProfilePageInSearchEngines}
+        | if $n != "" then .name = $n else . end
+        | if $b != "" then .bio = $b else . end')
+    if api_put "users/${username}" "$profile_data" >/dev/null; then
         echo "  ✓ Profile updated (name: ${name})."
     else
         echo "  ⚠ Profile update failed – please check manually."
@@ -577,6 +722,8 @@ do_import() {
     echo ""
     echo "[2/2] Uploading photos and publishing statuses ..."
 
+    load_target_catalog
+
     local tmp_dir
     tmp_dir=$(mktemp -d)
 
@@ -584,14 +731,23 @@ do_import() {
     local clean_statuses
     clean_statuses=$(mktemp)
     tr -d '\000-\010\013\014\016-\037' < "${EXPORT_DIR}/statuses.json" > "$clean_statuses"
-    jq -c 'sort_by(.createdAt) | .[]' "$clean_statuses" > "${tmp_dir}/all.ndjson"
+    if ! jq -c 'sort_by(.createdAt) | .[]' "$clean_statuses" > "${tmp_dir}/all.ndjson"; then
+        echo "  ✗ statuses.json is not valid."
+        rm -rf "$clean_statuses" "$tmp_dir"
+        exit 1
+    fi
     rm -f "$clean_statuses"
 
     local skipped=0 resumed=0 published=0 failed=0 total
-    total=$(wc -l < "${tmp_dir}/all.ndjson")
-    local current=0
+    total=$(($(wc -l < "${tmp_dir}/all.ndjson")))
+    local current=0 aborted=0
 
     while IFS= read -r status_json; do
+        # An expired token fails for every remaining post as well.
+        if [[ "$(api_http_code)" == "401" ]]; then
+            aborted=1
+            break
+        fi
         current=$((current + 1))
         local sid
         sid=$(echo "$status_json" | jq -r '.id')
@@ -632,49 +788,23 @@ do_import() {
             desc=$(echo "$att_json" | jq -r '.description // ""')
             desc=$(apply_hashtag_map "$desc")
 
-            # Extract all available metadata from export
-            local loc_lat loc_lon
-            loc_lat=$(echo "$att_json" | jq -r '.location.latitude // ""')
-            loc_lon=$(echo "$att_json" | jq -r '.location.longitude // ""')
-
-            local exif_make exif_model exif_lens exif_exposure exif_aperture
-            local exif_iso exif_focal exif_focal_length exif_create_date
-            exif_make=$(echo         "$att_json" | jq -r '.metadata.exif.make // ""')
-            exif_model=$(echo        "$att_json" | jq -r '.metadata.exif.model // ""')
-            exif_lens=$(echo         "$att_json" | jq -r '.metadata.exif.lens // ""')
-            exif_exposure=$(echo     "$att_json" | jq -r '.metadata.exif.exposureTime // ""')
-            exif_aperture=$(echo     "$att_json" | jq -r '.metadata.exif.fNumber // ""')
-            exif_iso=$(echo          "$att_json" | jq -r '.metadata.exif.photographicSensitivity // ""')
-            exif_focal=$(echo        "$att_json" | jq -r '.metadata.exif.focalLenIn35mmFilm // ""')
-            exif_focal_length=$(echo "$att_json" | jq -r '.metadata.exif.focalLength // ""')
-            exif_create_date=$(echo  "$att_json" | jq -r '.metadata.exif.createDate // ""')
-
-            local license_id
-            license_id=$(echo "$att_json" | jq -r '.license.id // ""')
-
-            # Build multipart upload with correct field names (verified from browser DevTools)
-            local upload_args=(-F "file=@${local_file}" -F "description=${desc}")
-            [[ -n "$loc_lat"          ]] && upload_args+=(-F "latitude=${loc_lat}")
-            [[ -n "$loc_lon"          ]] && upload_args+=(-F "longitude=${loc_lon}")
-            [[ -n "$exif_make"        ]] && upload_args+=(-F "make=${exif_make}")
-            [[ -n "$exif_model"       ]] && upload_args+=(-F "model=${exif_model}")
-            [[ -n "$exif_lens"        ]] && upload_args+=(-F "lens=${exif_lens}")
-            [[ -n "$exif_exposure"    ]] && upload_args+=(-F "exposureTime=${exif_exposure}")
-            [[ -n "$exif_aperture"    ]] && upload_args+=(-F "fNumber=${exif_aperture}")
-            [[ -n "$exif_iso"         ]] && upload_args+=(-F "photographicSensitivity=${exif_iso}")
-            [[ -n "$exif_focal"       ]] && upload_args+=(-F "focalLenIn35mmFilm=${exif_focal}")
-            [[ -n "$exif_focal_length" ]] && upload_args+=(-F "focalLength=${exif_focal_length}")
-            [[ -n "$exif_create_date" ]] && upload_args+=(-F "createDate=${exif_create_date}")
-            [[ -n "$license_id"       ]] && upload_args+=(-F "licenseId=${license_id}")
-
+            # The upload endpoint only reads the file. Older servers ignore
+            # useOriginalImage and always re-encode the photo.
             local upload mid
-            upload=$(api_post_multipart "attachments" "${upload_args[@]}")
+            upload=$(api_post_multipart "attachments" \
+                -F "file=@\"${local_file}\"" -F "useOriginalImage=true") || upload=""
             mid=$(echo "$upload" | jq -r '.id // empty')
+
+            # Description, EXIF, license and location have to be set separately.
+            if [[ -n "$mid" ]] && ! api_put "attachments/${mid}" \
+                "$(attachment_metadata "$upload" "$att_json" "$desc")" >/dev/null; then
+                echo "  [${current}/${total}] ✗ Metadata rejected: ${local_file##*/}"
+                mid=""
+            fi
 
             if [[ -n "$mid" ]]; then
                 echo "  [${current}/${total}] ↑ ${local_file##*/} → Attachment ${mid}"
                 media_ids=$(echo "$media_ids" | jq --arg id "$mid" '. + [$id]')
-                sleep 3
             else
                 echo "  [${current}/${total}] ✗ Upload failed: ${local_file##*/}"
             fi
@@ -688,17 +818,21 @@ do_import() {
             continue
         fi
 
-        local note visibility sensitive comments_disabled post_data
+        local note visibility sensitive comments_disabled content_warning category_id post_data
         note=$(echo "$status_json" | jq -r '.note // ""')
         note=$(apply_hashtag_map "$note")
         visibility=$(echo "$status_json" | jq -r '.visibility // "public"')
         sensitive=$(echo "$status_json" | jq -r '.sensitive // false')
         comments_disabled=$(echo "$status_json" | jq -r '.commentsDisabled // false')
 
-        # --local flag: override visibility to quietPublic
+        content_warning=$(echo "$status_json" | jq -r '.contentWarning // ""')
+        category_id=$(target_category_id "$status_json")
+
+        # --local flag: import public posts as quietPublic
         # Posts are added to the profile only and not federated via ActivityPub.
         # Rate limit drops from 60s to 1s, making imports significantly faster.
-        [[ "$LOCAL_ONLY" -eq 1 ]] && visibility="quietPublic"
+        # Followers-only posts keep their visibility, quietPublic would expose them.
+        [[ "$LOCAL_ONLY" -eq 1 && "$visibility" == "public" ]] && visibility="quietPublic"
 
         post_data=$(jq -n \
             --arg note "$note" \
@@ -706,12 +840,16 @@ do_import() {
             --argjson sens "$sensitive" \
             --argjson cd "$comments_disabled" \
             --argjson mids "$media_ids" \
+            --arg cw "$content_warning" \
+            --arg cat "$category_id" \
             '{note: $note, visibility: $vis, sensitive: $sens,
-              commentsDisabled: $cd, attachmentIds: $mids}')
+              commentsDisabled: $cd, attachmentIds: $mids}
+             + (if $cw != "" then {contentWarning: $cw} else {} end)
+             + (if $cat != "" then {categoryId: $cat} else {} end)')
 
         local new_status new_id attempts=0 max_attempts=10 post_succeeded=0
         while [[ $attempts -lt $max_attempts ]]; do
-            new_status=$(api_post_json "statuses" "$post_data")
+            new_status=$(api_post_json "statuses" "$post_data") || true
             new_id=$(echo "$new_status" | jq -r '.id // empty')
             if [[ -n "$new_id" ]]; then
                 published=$((published + 1))
@@ -721,13 +859,17 @@ do_import() {
                 break
             fi
             local wait_seconds
-            wait_seconds=$(echo "$new_status" | jq -r '.parameters.waitSeconds // empty')
+            # Below 10 seconds the server sends decimals such as "7.3".
+            wait_seconds=$(echo "$new_status" | jq -r '.parameters.waitSeconds // empty | tonumber? // empty | ceil')
             if [[ -n "$wait_seconds" && "$wait_seconds" -gt 0 ]]; then
                 echo "  [${current}/${total}] ⏳ Rate limit – waiting ${wait_seconds}s ..."
                 sleep "$wait_seconds"
                 attempts=$((attempts + 1))
             else
-                echo "  [${current}/${total}] ✗ Status post failed: ${new_status}"
+                echo "  [${current}/${total}] ✗ Status post failed: ${sid}"
+                if [[ "$(api_http_code)" == "000" ]]; then
+                    echo "    Connection lost: check on the target whether the post exists before re-running."
+                fi
                 failed=$((failed + 1))
                 break
             fi
@@ -742,9 +884,17 @@ do_import() {
     rm -rf "$tmp_dir"
     echo ""
     echo "  ✓ Published: ${published} | ↩ Resumed: ${resumed} | Skipped: ${skipped} | ✗ Failed: ${failed}"
-    echo ""
-    echo "✓ Import complete."
     [[ -f "$RESUME_FILE" ]] && echo "  Resume file: ${RESUME_FILE}"
+    echo ""
+    [[ "$(api_http_code)" == "401" ]] && aborted=1
+    if [[ "$aborted" -eq 1 ]]; then
+        echo "✗ Import stopped: token expired or rejected. Re-run the command with a fresh token."
+        return 1
+    elif [[ "$failed" -gt 0 ]]; then
+        echo "✗ Import incomplete: re-run the command to retry failed posts."
+        return 1
+    fi
+    echo "✓ Import complete."
 }
 
 # ---------------------------------------------------------------------------
@@ -1797,7 +1947,7 @@ Usage:
   $0 export  --source URL --user NAME [--password PASS | --token TOKEN] [--debug]
   $0 import  --target URL --user NAME [--password PASS | --token TOKEN] [--email EMAIL] [--debug]
   $0 full    --source URL --source-user NAME --source-password PASS \\
-              --target URL --target-user NAME --target-password PASS [--debug]
+              --target URL --target-user NAME --target-password PASS [--local] [--debug]
   $0 cors    --s3-endpoint URL --s3-bucket NAME --s3-key KEY --s3-secret SECRET --origin URL
   $0 gallery [--export-dir PATH]
 
@@ -1806,12 +1956,13 @@ Options:
   --token TOKEN     Pass a Bearer token directly (recommended, always works)
                     Get the token: Browser → F12 → Network → any /api/v1/ request
                     → Request Headers → Cookie → copy only the "access-token" value
-  --email EMAIL     Email address for registration on the target instance (open instances only)
-  --local           Import in local-only mode: sets visibility to "quietPublic" so posts
+  --email EMAIL     Register a missing account with this address (open instances only)
+  --local           Import in local-only mode: public posts become "quietPublic", so they
                     appear on your profile but are not federated to followers' timelines.
                     Also reduces the rate limit from 60s to 1s between posts, making
                     large imports significantly faster. Recommended for historical photos.
-  --debug           Verbose curl output
+                    Followers-only posts keep their visibility and are still delivered.
+  --debug           Print API responses (may contain personal data)
   --export-dir PATH Path to export directory for the gallery subcommand (default: vernissage_export)
 
 CORS configuration (run once before importing):
@@ -1823,9 +1974,10 @@ CORS configuration (run once before importing):
     --origin https://new-instance.example
 
 Resume after interruption:
-  Successfully imported statuses are tracked in '${EXPORT_DIR}/.imported_ids'.
+  Successfully imported statuses are tracked per target in
+  '${EXPORT_DIR}/.imported_ids.<target>_<user>'.
   Simply re-run the import command – already imported statuses will be skipped.
-  To start fresh: rm ${EXPORT_DIR}/.imported_ids
+  To start fresh: delete that file.
 
 Typical workflow:
   Export:           $0 export --source URL --user NAME --token "eyJ..."
@@ -1896,12 +2048,12 @@ case "$MODE" in
             API_TOKEN="$TOKEN"
             echo "  Token provided directly."
         elif [[ -n "$PASSWORD" ]]; then
-            check_or_register "$TARGET" "$USER" "${EMAIL:-${USER}@${TARGET#*://}}" "$PASSWORD"
+            check_or_register "$TARGET" "$USER" "$EMAIL" "$PASSWORD"
         else
             echo "  Error: --token or --password required."
             usage
         fi
-        [[ "$LOCAL_ONLY" -eq 1 ]] && echo "  Local-only mode: posts will not be federated."
+        [[ "$LOCAL_ONLY" -eq 1 ]] && echo "  Local-only mode: public posts will not be federated."
         do_import "$TARGET" "$USER"
         ;;
 
@@ -1946,6 +2098,7 @@ case "$MODE" in
                 --target)          TARGET="$2";   shift 2 ;;
                 --target-user)     TGT_USER="$2"; shift 2 ;;
                 --target-password) TGT_PASS="$2"; shift 2 ;;
+                --local)           LOCAL_ONLY=1;   shift   ;;
                 --debug)           DEBUG=1;        shift   ;;
                 *) echo "Unknown option: $1"; usage ;;
             esac

@@ -1,0 +1,23 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: /bin/bash --version
+      - run: /bin/bash -n vernissage-migrator.sh
+      - run: PATH="/bin:$PATH" /bin/bash tests/regression.sh
+      - run: PATH="/bin:$PATH" /bin/bash tests/integration.sh

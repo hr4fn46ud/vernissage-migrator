@@ -7,6 +7,7 @@ This script was initially created for my own purpose and is in no way officially
 ## Features
 
 - Exports profile, photos, statuses, following and follower lists
+- Imports descriptions, EXIF data, licenses, locations, categories and content warnings
 - Generates a self-contained HTML photo album from the export (gallery)
 - Imports photos and statuses to a new instance, including rate limit handling
 - Automatically configures S3 bucket CORS for the target instance
@@ -35,9 +36,10 @@ Run the regression suite with:
 
 ```bash
 bash tests/regression.sh
+bash tests/integration.sh
 ```
 
-The gallery JavaScript syntax check additionally requires Node.js. Migration itself
+Both suites additionally require Node.js. Migration itself
 still only requires `curl` and `jq`.
 
 ## Quick Start
@@ -115,7 +117,7 @@ Exports profile, all photos and statuses, following and follower lists from the 
 | `--user NAME` | Username on the source instance |
 | `--token TOKEN` | Bearer token (recommended) |
 | `--password PASS` | Password (only for email+password accounts) |
-| `--debug` | Verbose curl output |
+| `--debug` | Print API responses (may contain personal data) |
 
 The export is saved to `./vernissage_export/` with the following structure:
 
@@ -130,7 +132,7 @@ vernissage_export/
     <status_id>_0.jpeg
     <status_id>_1.jpg
     ...
-  .imported_ids      # Resume file (created during import)
+  .imported_ids.*    # Resume file per target (created during import)
 ```
 
 ### `import`
@@ -149,14 +151,14 @@ Imports photos and statuses to the target instance. Supports resuming after inte
 | `--target URL` | Target instance URL |
 | `--user NAME` | Username on the target instance |
 | `--token TOKEN` | Bearer token from the target instance |
-| `--password PASS` | Password (triggers auto-registration if account doesn't exist) |
-| `--email EMAIL` | Email for registration (used with `--password` on open instances) |
-| `--local` | Local-only mode: sets visibility to `quietPublic`. Posts appear on your profile but are not federated to followers' timelines and not sent via ActivityPub. Also reduces the rate limit between posts from 60 s to 1 s, making large imports significantly faster. Recommended for historical photos. |
-| `--debug` | Verbose curl output |
+| `--password PASS` | Password (only for email+password accounts without two-factor authentication) |
+| `--email EMAIL` | Registers the account with this address if it does not exist yet (used with `--password` on open instances) |
+| `--local` | Local-only mode: public posts become `quietPublic`. They appear on your profile but are not federated to followers' timelines and not sent via ActivityPub. Also reduces the rate limit between posts from 60 s to 1 s, making large imports significantly faster. Recommended for historical photos. Followers-only posts keep their visibility and are delivered to followers. |
+| `--debug` | Print API responses (may contain personal data) |
 
 The script handles rate limiting automatically: if the server responds with HTTP 429, it reads the `waitSeconds` value from the response and retries after the specified delay (up to 10 attempts per status).
 
-**Local-only mode** is strongly recommended for most migrations. Without it, every imported post is federated via ActivityPub and appears in the timelines of all your followers — which can cause significant noise for 100+ photos. With `--local`, visibility is set to `quietPublic`: posts are visible on your profile but not federated, and the rate limit drops from 60 s to 1 s per post, making the import many times faster:
+**Local-only mode** is strongly recommended for most migrations. Without it, every imported post is federated via ActivityPub and appears in the timelines of all your followers — which can cause significant noise for 100+ photos. With `--local`, public posts become `quietPublic`: they are visible on your profile but not federated, and the rate limit drops from 60 s to 1 s per post, making the import many times faster:
 
 ```bash
 ./vernissage-migrator.sh import \
@@ -187,7 +189,7 @@ The output file `vernissage_export/gallery.html` opens directly in any browser �
 - **Tags** — clickable to filter the gallery
 - **Copy to clipboard** — one-click image copy from both the grid and the lightbox
 - **Sensitive content** blur with click-to-reveal
-- Fully self-contained — works offline from the local export directory
+- Works offline from the local export directory (when online, it loads two fonts from Google Fonts)
 
 ### `cors`
 
@@ -210,11 +212,13 @@ Configures CORS on the S3 bucket so browsers can load images directly from objec
 | `--s3-secret SECRET` | S3 secret access key |
 | `--origin URL` | The instance URL that needs to load the images |
 
+The command replaces the existing CORS rules of the bucket.
+
 **Why is CORS needed?** Browsers block cross-origin image requests unless the S3 bucket explicitly allows them via `Access-Control-Allow-Origin`. Without this, photos appear as black boxes in the UI even though the files are correctly stored.
 
 ### `full`
 
-Runs export and import in a single step (password-based login only).
+Runs export and import in a single step (password-based login only). `--local` is optional, see [`import`](#import).
 
 ```bash
 ./vernissage-migrator.sh full \
@@ -223,12 +227,13 @@ Runs export and import in a single step (password-based login only).
   --source-password PASSWORD \
   --target https://new-instance.example \
   --target-user USERNAME \
-  --target-password PASSWORD
+  --target-password PASSWORD \
+  --local
 ```
 
 ## Resume After Interruption
 
-Every successfully published status is tracked in `vernissage_export/.imported_ids`. If the import is interrupted (network error, expired token, etc.), simply re-run the same import command. Already imported statuses are automatically skipped.
+Every successfully published status is tracked in `vernissage_export/.imported_ids.<target>_<user>`, separately for each target account. A `.imported_ids` file of a version before 1.0 is assigned to the first target you import to. If the import is interrupted (network error, expired token, etc.), simply re-run the same import command. Already imported statuses are automatically skipped.
 
 ```bash
 # Re-run after interruption – already imported statuses are skipped
@@ -238,7 +243,7 @@ Every successfully published status is tracked in `vernissage_export/.imported_i
   --token "eyJ..."
 
 # Start completely fresh
-rm vernissage_export/.imported_ids
+rm vernissage_export/.imported_ids.*
 ```
 
 Progress output during import:
@@ -291,6 +296,8 @@ The Account Move notifies your followers via ActivityPub and redirects them to y
 
 **Attachments per status** — the script handles multiple attachments per status, but only photos are migrated. Video files follow the same flow but may fail depending on the target instance's configuration.
 
+**Not migrated** — avatar, header image, custom profile fields, pinned posts and HDR versions of photos. Licenses, categories and locations are matched by name; if the target instance does not have an entry, the photo is imported without it and licenses and locations are reported.
+
 **CAPTCHA-protected instances** — automatic registration is not possible on instances that require CAPTCHA verification. Register manually in the browser, then use `--token` for the import.
 
 ## Typical Migration Workflow
@@ -307,7 +314,7 @@ Source instance                        Target instance
                                        to transfer followers/followings
 ```
 
-**Estimated time:** roughly 3–5 seconds per photo due to the API rate limit of ~1 post per minute on most instances. For 300 photos, expect 5–8 hours. The rate limit handling is automatic; the script will pause and retry as needed.
+**Estimated time:** the server accepts one regular post per minute by default, so 300 posts take about 5 hours. With `--local` the limit is one post per second, and upload speed decides. The script waits and retries as needed.
 
 ## Troubleshooting
 
@@ -335,10 +342,10 @@ MIT
 
 ## Star History
 
-<a href="https://www.star-history.com/?repos=netherwraith%2Fvernissage-migrator&type=date&legend=top-left">
+<a href="https://www.star-history.com/?repos=hr4fn46ud%2Fvernissage-migrator&type=date&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=netherwraith/vernissage-migrator&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=netherwraith/vernissage-migrator&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=netherwraith/vernissage-migrator&type=date&legend=top-left" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=hr4fn46ud/vernissage-migrator&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=hr4fn46ud/vernissage-migrator&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=hr4fn46ud/vernissage-migrator&type=date&legend=top-left" />
  </picture>
 </a>
