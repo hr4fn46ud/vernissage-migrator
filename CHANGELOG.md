@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1
+
+### Fixed
+
+- An option without its value at the end of the command line, such as `--user`, caused an endless loop. It now reports an error.
+- `HASHTAG_MAP` also replaced the beginning of longer hashtags: `#photo=#foto` changed `#photography` to `#fotography`. Only whole hashtags are replaced now.
+- An export that failed while fetching statuses, following or followers did not show the HTTP status. It now prints the same diagnosis as a failed profile request, and `--debug` covers these requests too.
+- The README called `gallery.html` self-contained. It needs `gallery_data.js` and `photos/` next to it.
+
 ## 1.0
 
 Checked against the source code of VernissageServer 1.20, 1.43 and 1.46.

@@ -47,6 +47,8 @@ http.createServer((req, res) => {
     if (path === '/register') { state.registered.push(json()); return send(201); }
     if (token && !state.tokenValid) return send(401, { code: 'unauthorized' });
 
+    if (state.failPath && path === state.failPath) return send(state.failCode);
+
     const own = name => token === `token-${name}`;
     if (req.method === 'GET' && path === '/users/source')
       return send(200, { id: '2', userName: 'source', account: 'source@example.test', name: 'Neu', bio: 'New #old', ...(own('source') && { emailWasConfirmed: true }) });

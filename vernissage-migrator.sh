@@ -18,7 +18,7 @@
 # Configuration
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION="1.0"
+SCRIPT_VERSION="1.0.1"
 EXPORT_DIR="${EXPORT_DIR:-vernissage_export}"
 # Ensure absolute path (also works when EXPORT_DIR is passed via environment variable)
 if [[ "${EXPORT_DIR}" != /* ]]; then
@@ -65,9 +65,12 @@ apply_hashtag_map() {
     for mapping in "${HASHTAG_MAP[@]+"${HASHTAG_MAP[@]}"}"; do
         local old="${mapping%%=*}"
         local new="${mapping#*=}"
-        text="${text//$old/$new}"
+        [[ -z "$old" ]] && continue
+        # Replace whole hashtags only: "#photo" must not match within "#photography".
+        text=$(printf '%s' "$text" | jq -Rrsj --arg old "$old" --arg new "$new" \
+            'gsub("\\Q\($old)\\E(?![\\p{L}\\p{M}\\p{N}_])"; $new)')
     done
-    echo "$text"
+    printf '%s\n' "$text"
 }
 
 json_escape() {
@@ -178,6 +181,24 @@ api_get() {
     printf '%s' "$body"
 }
 
+# Explain the HTTP status of a failed export request.
+print_http_hint() {
+    case "$1" in
+        401|403)
+            echo "  Hint: Token rejected by instance (expired or wrong). Grab a fresh access-token from browser DevTools."
+            ;;
+        404)
+            echo "  Hint: User or instance not found. Check --user and the instance URL."
+            ;;
+        000|0)
+            echo "  Hint: Instance unreachable. Check the URL and your network connection."
+            ;;
+        *)
+            echo "  Hint: Unexpected API response; see --debug for details."
+            ;;
+    esac
+}
+
 is_own_profile() {
     printf '%s' "$1" | jq -e 'has("emailWasConfirmed") and .emailWasConfirmed != null' &>/dev/null
 }
@@ -195,12 +216,9 @@ api_get_paginated() {
     while true; do
         local params="limit=${limit}"
         [[ -n "$max_id" ]] && params="${params}&maxId=${max_id}"
-        rdelay
         local page
-        if ! page=$(curl -sf "${API_BASE}/${path}?${params}" \
-            -H "Accept: application/json" \
-            -H "Authorization: Bearer ${API_TOKEN}"); then
-            echo "  ✗ GET ${path} failed while fetching a paginated response." >&2
+        if ! page=$(api_get "${path}?${params}"); then
+            echo "  ✗ GET ${path} failed while fetching a paginated response (HTTP $(api_http_code))." >&2
             return 1
         fi
 
@@ -347,20 +365,7 @@ do_export() {
         local http_code
         http_code=$(api_http_code)
         echo "  ✗ Could not load profile (HTTP ${http_code})."
-        case "$http_code" in
-            401|403)
-                echo "  Hint: Token rejected by instance (expired or wrong). Grab a fresh access-token from browser DevTools."
-                ;;
-            404)
-                echo "  Hint: User or instance not found. Check --user and the instance URL."
-                ;;
-            000|0)
-                echo "  Hint: Instance unreachable. Check the URL and your network connection."
-                ;;
-            *)
-                echo "  Hint: Unexpected API response; see --debug for details."
-                ;;
-        esac
+        print_http_hint "$http_code"
         rm -rf "$staging_dir"
         exit 1
     fi
@@ -387,6 +392,7 @@ do_export() {
     echo "[2/4] Fetching statuses (photos) ..."
     local statuses
     if ! statuses=$(api_get_paginated "users/${username}/statuses"); then
+        print_http_hint "$(api_http_code)"
         rm -rf "$staging_dir"
         echo "  ✗ Export aborted; existing export files were left unchanged."
         exit 1
@@ -434,6 +440,7 @@ do_export() {
     echo "[3/4] Fetching following list ..."
     local following
     if ! following=$(api_get_paginated "users/${username}/following"); then
+        print_http_hint "$(api_http_code)"
         rm -rf "$staging_dir"
         echo "  ✗ Export aborted; existing export files were left unchanged."
         exit 1
@@ -444,6 +451,7 @@ do_export() {
     echo "[4/4] Fetching followers list ..."
     local followers
     if ! followers=$(api_get_paginated "users/${username}/followers"); then
+        print_http_hint "$(api_http_code)"
         rm -rf "$staging_dir"
         echo "  ✗ Export aborted; existing export files were left unchanged."
         exit 1
@@ -1940,6 +1948,13 @@ HTMLEOF
 # CLI
 # ---------------------------------------------------------------------------
 
+# Options that take a value must be followed by one.
+require_value() {
+    [[ $# -ge 2 ]] && return 0
+    echo "Error: Option $1 requires a value." >&2
+    exit 1
+}
+
 usage() {
     cat <<EOF
 Usage:
@@ -2005,10 +2020,10 @@ case "$MODE" in
         SOURCE="" USER="" PASSWORD="" TOKEN=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                --source)   SOURCE="$2";   shift 2 ;;
-                --user)     USER="$2";     shift 2 ;;
-                --password) PASSWORD="$2"; shift 2 ;;
-                --token)    TOKEN="$2";    shift 2 ;;
+                --source)   require_value "$@"; SOURCE="$2";   shift 2 ;;
+                --user)     require_value "$@"; USER="$2";     shift 2 ;;
+                --password) require_value "$@"; PASSWORD="$2"; shift 2 ;;
+                --token)    require_value "$@"; TOKEN="$2";    shift 2 ;;
                 --debug)    DEBUG=1;       shift   ;;
                 *) echo "Unknown option: $1"; usage ;;
             esac
@@ -2031,11 +2046,11 @@ case "$MODE" in
         TARGET="" USER="" EMAIL="" PASSWORD="" TOKEN=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                --target)   TARGET="$2";   shift 2 ;;
-                --user)     USER="$2";     shift 2 ;;
-                --email)    EMAIL="$2";    shift 2 ;;
-                --password) PASSWORD="$2"; shift 2 ;;
-                --token)    TOKEN="$2";    shift 2 ;;
+                --target)   require_value "$@"; TARGET="$2";   shift 2 ;;
+                --user)     require_value "$@"; USER="$2";     shift 2 ;;
+                --email)    require_value "$@"; EMAIL="$2";    shift 2 ;;
+                --password) require_value "$@"; PASSWORD="$2"; shift 2 ;;
+                --token)    require_value "$@"; TOKEN="$2";    shift 2 ;;
                 --local)    LOCAL_ONLY=1;  shift   ;;
                 --debug)    DEBUG=1;       shift   ;;
                 *) echo "Unknown option: $1"; usage ;;
@@ -2061,11 +2076,11 @@ case "$MODE" in
         S3_ENDPOINT="" S3_BUCKET="" S3_KEY="" S3_SECRET="" S3_ORIGIN=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                --s3-endpoint) S3_ENDPOINT="$2"; shift 2 ;;
-                --s3-bucket)   S3_BUCKET="$2";   shift 2 ;;
-                --s3-key)      S3_KEY="$2";       shift 2 ;;
-                --s3-secret)   S3_SECRET="$2";    shift 2 ;;
-                --origin)      S3_ORIGIN="$2";    shift 2 ;;
+                --s3-endpoint) require_value "$@"; S3_ENDPOINT="$2"; shift 2 ;;
+                --s3-bucket)   require_value "$@"; S3_BUCKET="$2";   shift 2 ;;
+                --s3-key)      require_value "$@"; S3_KEY="$2";       shift 2 ;;
+                --s3-secret)   require_value "$@"; S3_SECRET="$2";    shift 2 ;;
+                --origin)      require_value "$@"; S3_ORIGIN="$2";    shift 2 ;;
                 *) echo "Unknown option: $1"; usage ;;
             esac
         done
@@ -2078,7 +2093,7 @@ case "$MODE" in
         GDIR=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                --export-dir) GDIR="$2"; shift 2 ;;
+                --export-dir) require_value "$@"; GDIR="$2"; shift 2 ;;
                 *) echo "Unknown option: $1"; usage ;;
             esac
         done
@@ -2092,12 +2107,12 @@ case "$MODE" in
         SOURCE="" SRC_USER="" SRC_PASS="" TARGET="" TGT_USER="" TGT_PASS=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                --source)          SOURCE="$2";   shift 2 ;;
-                --source-user)     SRC_USER="$2"; shift 2 ;;
-                --source-password) SRC_PASS="$2"; shift 2 ;;
-                --target)          TARGET="$2";   shift 2 ;;
-                --target-user)     TGT_USER="$2"; shift 2 ;;
-                --target-password) TGT_PASS="$2"; shift 2 ;;
+                --source)          require_value "$@"; SOURCE="$2";   shift 2 ;;
+                --source-user)     require_value "$@"; SRC_USER="$2"; shift 2 ;;
+                --source-password) require_value "$@"; SRC_PASS="$2"; shift 2 ;;
+                --target)          require_value "$@"; TARGET="$2";   shift 2 ;;
+                --target-user)     require_value "$@"; TGT_USER="$2"; shift 2 ;;
+                --target-password) require_value "$@"; TGT_PASS="$2"; shift 2 ;;
                 --local)           LOCAL_ONLY=1;   shift   ;;
                 --debug)           DEBUG=1;        shift   ;;
                 *) echo "Unknown option: $1"; usage ;;

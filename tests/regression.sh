@@ -45,12 +45,18 @@ pass "resume lookup requires a complete ID match"
 pass "pagination propagates transport failures"
 
 (
-    curl() { printf '%s\n' '{"unexpected":[]}'; }
+    curl() { printf '%s\n%s' '{"unexpected":[]}' 200; }
     if api_get_paginated "users/test/statuses" >/dev/null 2>&1; then
         exit 1
     fi
 ) || fail "pagination rejects malformed payloads"
 pass "pagination rejects malformed payloads"
+
+HASHTAG_MAP=('#foto=#photo' '#a.b=#x&y')
+assert_eq '#photo, #fotografie #fotoübung #foto_1 (#photo) #aXb #x&y "#photo"' \
+    "$(apply_hashtag_map '#foto, #fotografie #fotoübung #foto_1 (#foto) #aXb #a.b "#foto"')" \
+    "hashtag mapping replaces whole hashtags only"
+HASHTAG_MAP=()
 
 fixture="${TEST_DIR}/gallery"
 mkdir -p "${fixture}/photos"

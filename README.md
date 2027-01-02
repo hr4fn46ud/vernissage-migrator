@@ -8,7 +8,7 @@ This script was initially created for my own purpose and is in no way officially
 
 - Exports profile, photos, statuses, following and follower lists
 - Imports descriptions, EXIF data, licenses, locations, categories and content warnings
-- Generates a self-contained HTML photo album from the export (gallery)
+- Generates an offline HTML photo album from the export (gallery)
 - Imports photos and statuses to a new instance, including rate limit handling
 - Automatically configures S3 bucket CORS for the target instance
 - Resume support: interrupted imports pick up where they left off
@@ -127,7 +127,8 @@ vernissage_export/
   statuses.json      # All statuses with attachment metadata
   following.json     # List of followed accounts
   followers.json     # List of followers
-  gallery.html       # Self-contained photo album (auto-generated)
+  gallery.html       # Photo album (auto-generated)
+  gallery_data.js    # Data of the photo album (auto-generated)
   photos/            # Downloaded photo files
     <status_id>_0.jpeg
     <status_id>_1.jpg
@@ -170,7 +171,7 @@ The script handles rate limiting automatically: if the server responds with HTTP
 
 ### `gallery`
 
-Generates a self-contained HTML photo album from an existing export. The gallery is automatically created at the end of every `export` and `full` run, but can also be regenerated standalone at any time.
+Generates an HTML photo album from an existing export. The gallery is automatically created at the end of every `export` and `full` run, but can also be regenerated standalone at any time.
 
 ```bash
 ./vernissage-migrator.sh gallery
@@ -178,7 +179,7 @@ Generates a self-contained HTML photo album from an existing export. The gallery
 ./vernissage-migrator.sh gallery --export-dir /path/to/vernissage_export
 ```
 
-The output file `vernissage_export/gallery.html` opens directly in any browser — no server required. Features include:
+The output file `vernissage_export/gallery.html` opens directly in any browser — no server required. It needs `gallery_data.js` and the `photos/` directory next to it, so copy or move all three together. Features include:
 
 - **Grid and list views** with smooth transitions
 - **Light/dark mode toggle** — respects your system preference, manually switchable, setting is remembered
@@ -265,7 +266,7 @@ Edit the configuration block at the top of the script:
 REQUEST_DELAY=0.5
 
 # Remap hashtags in descriptions and post content
-# Format: "#old=#new"
+# Format: "#old=#new" (whole hashtags only, case-sensitive)
 HASHTAG_MAP=("#sourceinstance=#targetinstance" "#oldtag=#newtag")
 
 # Override profile fields (empty = use value from export)

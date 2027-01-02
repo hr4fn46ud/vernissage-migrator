@@ -35,7 +35,30 @@ export EXPORT_DIR="${TEST_DIR}/ex,po;rt"
 migrator() { bash "${TEST_DIR}/migrator.sh" "$@" > "${TEST_DIR}/log" 2>&1; }
 do_import() { migrator import --target "$BASE" --user target --token token-target "$@"; }
 
+# The watchdog ends a run that hangs instead of reporting the missing value.
+for args in "export --source" "import --target x --user" "cors --s3-key" "gallery --export-dir" "full --source-user"; do
+    # shellcheck disable=SC2086
+    bash "${TEST_DIR}/migrator.sh" $args > "${TEST_DIR}/log" 2>&1 &
+    pid=$!
+    ( sleep 10; kill "$pid" 2>/dev/null ) > /dev/null 2>&1 &
+    watchdog=$!
+    if wait "$pid"; then fail "option without a value is rejected (${args})"; fi
+    kill "$watchdog" 2>/dev/null || true
+    grep -q 'requires a value' "${TEST_DIR}/log" || fail "option without a value is rejected (${args})"
+done
+pass "option without a value is rejected"
+
 start_server
+for list in statuses following followers; do
+    set_state "{\"failPath\":\"/users/source/${list}\",\"failCode\":401}"
+    if migrator export --source "$BASE" --user source --token token-source; then fail "failed list request explains the HTTP status"; fi
+    grep -q 'HTTP 401' "${TEST_DIR}/log" && grep -q 'Hint: Token rejected' "${TEST_DIR}/log" \
+        || fail "failed list request explains the HTTP status"
+    [[ ! -e "$EXPORT_DIR" ]] || fail "failed list request leaves no export"
+done
+pass "failed list request explains the HTTP status"
+set_state '{"failPath":""}'
+
 if migrator export --source "$BASE" --user source --token token-other; then fail "export rejects a foreign token"; fi
 [[ ! -e "$EXPORT_DIR" ]] || fail "export rejects a foreign token"
 pass "export rejects a foreign token"
